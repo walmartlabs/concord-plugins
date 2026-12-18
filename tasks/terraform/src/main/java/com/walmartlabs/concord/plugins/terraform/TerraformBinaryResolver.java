@@ -32,9 +32,11 @@ import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 public class TerraformBinaryResolver {
 
@@ -42,6 +44,7 @@ public class TerraformBinaryResolver {
 
     private static final String DEFAULT_TERRAFORM_VERSION = "0.12.5";
     private static final String DEFAULT_TOOL_URL_TEMPLATE = "https://releases.hashicorp.com/terraform/%s/terraform_%s_%s_%s.zip";
+    private static final Pattern TOOL_VERSION_PATTERN = Pattern.compile("[0-9A-Za-z][0-9A-Za-z._+-]*");
 
     private final Map<String, Object> cfg;
     private final Path workDir;
@@ -64,6 +67,9 @@ public class TerraformBinaryResolver {
      * Initialize the Terraform binary.
      * <p>
      * The method tries the following:
+     * - if "toolVersion" is specified and "dockerImage" is not, uses
+     *   ${workDir}/.terraform/versions/${version}/${os}_${arch}/terraform, downloading it (from "toolUrl" when
+     *   specified) if missing
      * - downloads the binary's archive if "toolUrl" is specified
      * - the local ${workDir}/.terraform/terraform
      * - a "terraform" binary in $PATH (unless "ignoreLocalBinary" is set to "true")
@@ -84,6 +90,9 @@ public class TerraformBinaryResolver {
      * <p>
      * We will also allow the user to specify the full URL if they want to download the tool zip from
      * an internal repository manager or other internally managed host.
+     * <p>
+     * An explicit "toolVersion" gets its own directory, so task calls that need different Terraform versions
+     * can run concurrently in the same process working directory.
      *
      * @return
      * @throws Exception
@@ -93,6 +102,12 @@ public class TerraformBinaryResolver {
         Path dstDir = workDir.resolve(".terraform");
         if (!Files.exists(dstDir)) {
             Files.createDirectories(dstDir);
+        }
+
+        // with dockerImage the binary comes from the container as before
+        String toolVersion = userToolVersion(cfg);
+        if (toolVersion != null && dockerImage == null) {
+            return new TerraformExecutable(resolveVersionedBinary(dstDir, toolVersion), false);
         }
 
         // try ${workDir}/.terraform/terraform first
@@ -148,6 +163,68 @@ public class TerraformBinaryResolver {
         }
 
         return new TerraformExecutable(binaryInWorkDir, false);
+    }
+
+    /**
+     * Returns ${dstDir}/versions/${version}/${os}_${arch}/terraform, installing it if missing.
+     * The archive is unpacked into a temporary directory and then moved into place atomically, so concurrent
+     * calls for the same version never see a partially unpacked binary.
+     */
+    private Path resolveVersionedBinary(Path dstDir, String toolVersion) throws IOException {
+        String platform = toolOs() + "_" + toolArch(cfg);
+        // the platform becomes a directory name too
+        if (!TOOL_VERSION_PATTERN.matcher(platform).matches()) {
+            throw new IllegalArgumentException("Invalid '" + TaskConstants.TOOL_ARCH_KEY + "' value: " + toolArch(cfg));
+        }
+        Path versionDir = dstDir.resolve("versions").resolve(toolVersion).resolve(platform);
+        Path binary = versionDir.resolve("terraform");
+        if (Files.exists(binary)) {
+            if (debug) {
+                log.info("init -> using the existing binary {}", workDir.relativize(binary));
+            }
+            return binary;
+        }
+
+        String toolUrl = userToolUrl(cfg);
+        if (toolUrl == null) {
+            toolUrl = defaultToolUrl(cfg);
+        }
+
+        if (debug) {
+            log.info("init -> installing Terraform {} from {} into {}", toolVersion, toolUrl, workDir.relativize(versionDir));
+        }
+
+        Files.createDirectories(versionDir.getParent());
+        Path unpackDir = Files.createTempDirectory(versionDir.getParent(), ".unpack");
+        try {
+            downloadAndUnpack(toolUrl, unpackDir);
+            if (!Files.exists(unpackDir.resolve("terraform"))) {
+                String msg = String.format("Can't find the binary in %s after unpacking %s", workDir.relativize(unpackDir), toolUrl);
+                throw new IllegalStateException(msg);
+            }
+
+            try {
+                Files.move(unpackDir, versionDir, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException e) {
+                // a concurrent call installed the same version first. The exception type depends on the OS
+                // (FileAlreadyExistsException, DirectoryNotEmptyException or a plain FileSystemException).
+                if (!Files.exists(binary)) {
+                    throw e;
+                }
+                if (debug) {
+                    log.info("init -> Terraform {} was installed concurrently, using it", toolVersion);
+                }
+            }
+        } finally {
+            if (Files.exists(unpackDir)) {
+                IOUtils.deleteRecursively(unpackDir);
+            }
+        }
+
+        if (!Files.exists(binary)) {
+            throw new IllegalStateException("Can't find the binary in the expected place: " + workDir.relativize(binary));
+        }
+        return binary;
     }
 
     private void downloadAndUnpack(String toolUrl, Path dst) throws IOException {
@@ -235,30 +312,45 @@ public class TerraformBinaryResolver {
         return null;
     }
 
-    private static String defaultToolUrl(Map<String, Object> cfg) {
-        String tfOs;
+    private static String userToolVersion(Map<String, Object> cfg) {
+        String toolVersion = MapUtils.getString(cfg, TaskConstants.TOOL_VERSION_KEY);
+        if (toolVersion == null || toolVersion.isEmpty()) {
+            return null;
+        }
+        // the version becomes a directory name
+        if (!TOOL_VERSION_PATTERN.matcher(toolVersion).matches()) {
+            throw new IllegalArgumentException("Invalid '" + TaskConstants.TOOL_VERSION_KEY + "' value: " + toolVersion);
+        }
+        return toolVersion;
+    }
+
+    private static String toolOs() {
         String os = System.getProperty("os.name").toLowerCase();
         if (os.contains("mac")) {
-            tfOs = "darwin";
+            return "darwin";
         } else if (os.contains("nux")) {
-            tfOs = "linux";
+            return "linux";
         } else if (os.contains("win")) {
-            tfOs = "windows";
+            return "windows";
         } else if (os.contains("sunos")) {
-            tfOs = "solaris";
-        } else {
-            throw new IllegalArgumentException("Your operating system is not supported: " + os);
+            return "solaris";
         }
+        throw new IllegalArgumentException("Your operating system is not supported: " + os);
+    }
 
+    private static String toolArch(Map<String, Object> cfg) {
         String tfArch = MapUtils.getString(cfg, TaskConstants.TOOL_ARCH_KEY, null);
-        if (tfArch == null) {
-            String arch = System.getProperty("os.arch").toLowerCase();
-            tfArch = (arch.equals("aarch64") || arch.equals("arm64")) ? "arm64" : "amd64";
+        if (tfArch != null) {
+            return tfArch;
         }
+        String arch = System.getProperty("os.arch").toLowerCase();
+        return (arch.equals("aarch64") || arch.equals("arm64")) ? "arm64" : "amd64";
+    }
 
+    private static String defaultToolUrl(Map<String, Object> cfg) {
         // check to see if the user has specified a version of the tool to use, if not use the default version.
         String toolVersion = MapUtils.getString(cfg, TaskConstants.TOOL_VERSION_KEY, DEFAULT_TERRAFORM_VERSION);
-        return String.format(DEFAULT_TOOL_URL_TEMPLATE, toolVersion, toolVersion, tfOs, tfArch);
+        return String.format(DEFAULT_TOOL_URL_TEMPLATE, toolVersion, toolVersion, toolOs(), toolArch(cfg));
     }
 
     public interface BinaryDownloader {
